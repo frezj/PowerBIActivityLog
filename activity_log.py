@@ -1,3 +1,4 @@
+import argparse
 import os
 import re
 import sys
@@ -10,7 +11,11 @@ load_dotenv_file(os.path.dirname(os.path.abspath(__file__)))
 
 ACTIVITY = 'ViewReport'
 DEFAULT_TABLE = 'py.activity_log'
+DEFAULT_RELOAD_HOURS = 2
 COLUMNS = ['UserId', 'WorkSpaceName', 'ArtifactName', 'ActivityTime']
+
+# API returns only the last 28 days
+RETENTION = timedelta(days=28)
 
 # schema.table or [db].[schema].[table], no spaces or quotes
 TABLE_RE = re.compile(r'^(\[?\w+\]?\.){0,2}\[?\w+\]?$')
@@ -25,14 +30,68 @@ def load_db_config(env=None):
     table = env.get('ACTIVITY_LOG_TABLE') or DEFAULT_TABLE
     if not TABLE_RE.match(table):
         raise ConfigError(f'ACTIVITY_LOG_TABLE is not a valid table name: {table!r}')
-    return {'conn_str': conn_str, 'table': table}
+    reload_hours = env.get('ACTIVITY_LOG_RELOAD_HOURS') or str(DEFAULT_RELOAD_HOURS)
+    if not reload_hours.isdecimal():
+        raise ConfigError(f'ACTIVITY_LOG_RELOAD_HOURS must be a whole number >= 0: {reload_hours!r}')
+    return {'conn_str': conn_str, 'table': table, 'reload_hours': int(reload_hours)}
+
+
+def floor_hour(value):
+    return value.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
 
 
 # Start and end of the last full hour in UTC
 def last_full_hour(now=None):
-    now = now or datetime.now(timezone.utc)
-    end = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    end = floor_hour(now or datetime.now(timezone.utc))
     return end - timedelta(hours=1), end
+
+
+# --from / --to: UTC date or date and hour, e.g. 2026-11-30 or 2026-11-30T09
+def parse_hour_arg(value):
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'not a date: {value!r}, use 2026-11-30 or 2026-11-30T09') from None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return floor_hour(parsed)
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description='Load Power BI ViewReport events to SQL Server.')
+    parser.add_argument('--from', dest='start', type=parse_hour_arg, metavar='HOUR',
+                        help='reload from this UTC hour instead of the last loaded hour')
+    parser.add_argument('--to', dest='end', type=parse_hour_arg, metavar='HOUR',
+                        help='reload up to this UTC hour (not included), default the end of the last full hour')
+    return parser.parse_args(argv)
+
+
+# Window to (re)load: from the last loaded hour minus reload_hours to the end of the last full hour.
+# The last hours are loaded again because events can show up in the log up to an hour late.
+def load_window(now, last_loaded=None, reload_hours=DEFAULT_RELOAD_HOURS, start=None, end=None):
+    last_start, last_end = last_full_hour(now)
+    end = min(end or last_end, last_end)
+    if start is None:
+        last_hour = floor_hour(last_loaded.replace(tzinfo=timezone.utc)) if last_loaded else last_start
+        start = last_hour - timedelta(hours=reload_hours)
+    # Older events are not in the API any more. Do not delete them from the table.
+    earliest = floor_hour(now) - RETENTION + timedelta(hours=1)
+    if start < earliest:
+        print(f'Activity log keeps 28 days, start moved from {start:%Y-%m-%d %H:%M} to {earliest:%Y-%m-%d %H:%M} UTC')
+        start = earliest
+    if start >= end:
+        raise ConfigError(f'Nothing to load: start {start:%Y-%m-%d %H:%M} is not before end {end:%Y-%m-%d %H:%M}')
+    return start, end
+
+
+# Split [start, end) at UTC midnight, the API takes one day per request
+def day_chunks(start, end):
+    chunks = []
+    while start < end:
+        midnight = (start + timedelta(days=1)).replace(hour=0)
+        chunks.append((start, min(midnight, end)))
+        start = chunks[-1][1]
+    return chunks
 
 
 # API wants ISO 8601 UTC in single quotes
@@ -55,6 +114,14 @@ def get_activity_events(client, start, end, activity=ACTIVITY):
                                action='Failed to get activity events'))
 
 
+# Same, for a range over several days
+def get_events_range(client, start, end, activity=ACTIVITY):
+    events = []
+    for chunk_start, chunk_end in day_chunks(start, end):
+        events.extend(get_activity_events(client, chunk_start, chunk_end, activity))
+    return events
+
+
 # CreationTime comes as '2023-05-23T08:06:47', sometimes with fraction or Z
 def parse_time(value):
     value = value.rstrip('Z')
@@ -65,23 +132,41 @@ def parse_time(value):
 
 
 # Keep only the columns we load. Some events have no workspace or artifact name.
+# Seconds only: datetime2(0) would round 09:59:59.6 to the next hour.
 def to_rows(events):
-    return [(e.get('UserId'), e.get('WorkSpaceName'), e.get('ArtifactName'), parse_time(e['CreationTime']))
+    return [(e.get('UserId'), e.get('WorkSpaceName'), e.get('ArtifactName'),
+             parse_time(e['CreationTime']).replace(microsecond=0))
             for e in events]
 
 
-def insert_rows(conn, table, rows):
-    sql = f"INSERT INTO {table} ({', '.join(COLUMNS)}) VALUES (?, ?, ?, ?)"
+# Latest ActivityTime in the table (naive UTC), None if the table is empty
+def get_last_loaded(conn, table):
     cursor = conn.cursor()
     try:
-        cursor.fast_executemany = True
-        cursor.executemany(sql, rows)
+        cursor.execute(f'SELECT MAX(ActivityTime) FROM {table}')
+        row = cursor.fetchone()
+        return row[0] if row else None
+    finally:
+        cursor.close()
+
+
+# Delete [start, end) and insert rows in one transaction, so a re-run gives no duplicates
+def replace_rows(conn, table, start, end, rows):
+    params = (start.replace(tzinfo=None), end.replace(tzinfo=None))
+    cursor = conn.cursor()
+    try:
+        cursor.execute(f'DELETE FROM {table} WHERE ActivityTime >= ? AND ActivityTime < ?', params)
+        deleted = cursor.rowcount
+        if rows:
+            cursor.fast_executemany = True
+            cursor.executemany(f"INSERT INTO {table} ({', '.join(COLUMNS)}) VALUES (?, ?, ?, ?)", rows)
         conn.commit()
     except Exception:
         conn.rollback()
         raise
     finally:
         cursor.close()
+    return deleted
 
 
 def connect_db(conn_str):
@@ -89,30 +174,29 @@ def connect_db(conn_str):
     return pyodbc.connect(conn_str)
 
 
-# Load ViewReport events of the last full hour to SQL Server
-def main():
+# Load ViewReport events since the last loaded hour to SQL Server
+def main(argv=None):
+    args = parse_args(argv)
     db = load_db_config()
-    start, end = last_full_hour()
-    client = connect()
-    events = get_activity_events(client, start, end)
-    rows = to_rows(events)
-    print(f'{len(rows)} {ACTIVITY} events from {start:%Y-%m-%d %H:%M} to {end:%H:%M} UTC')
-    for row in rows[:10]:
-        print('  ', *row)
-    if not rows:
-        return 0
     conn = connect_db(db['conn_str'])
     try:
-        insert_rows(conn, db['table'], rows)
+        last_loaded = None if args.start else get_last_loaded(conn, db['table'])
+        start, end = load_window(datetime.now(timezone.utc), last_loaded, db['reload_hours'], args.start, args.end)
+        client = connect()
+        rows = to_rows(get_events_range(client, start, end))
+        print(f'{len(rows)} {ACTIVITY} events from {start:%Y-%m-%d %H:%M} to {end:%Y-%m-%d %H:%M} UTC')
+        for row in rows[:10]:
+            print('  ', *row)
+        deleted = replace_rows(conn, db['table'], start, end, rows)
     finally:
         conn.close()
-    print(f'Inserted {len(rows)} rows into {db["table"]}')
+    print(f'Deleted {deleted} old rows, inserted {len(rows)} rows into {db["table"]}')
     return 0
 
 
-def run():
+def run(argv=None):
     try:
-        exit_code = main()
+        exit_code = main(argv)
     except ConfigError as e:
         print(f'Config error: {e}')
         exit_code = 2
